@@ -114,9 +114,16 @@ let lastNetStats = null;
 function runPS(script, timeoutMs = 10000) {
   return new Promise((resolve) => {
     const timer = setTimeout(() => resolve('{}'), timeoutMs);
+    // -EncodedCommand, not -Command "...": exec() goes through cmd.exe, which
+    // ends the command at the first newline. Every multi-line script here
+    // (the stats collector, the idle check) was therefore running only its
+    // first line and reporting nothing - GPU "N/A", no disks, idle 0 - for
+    // as long as this agent has existed. Base64 carries the whole script
+    // through untouched, quotes and all.
+    const encoded = Buffer.from(String(script), 'utf16le').toString('base64');
     exec(
-      `powershell -NoProfile -NonInteractive -Command "${script.replace(/"/g, '\"')}"`,
-      { windowsHide: true, timeout: timeoutMs },
+      `powershell -NoProfile -NonInteractive -EncodedCommand ${encoded}`,
+      { windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout) => {
         clearTimeout(timer);
         resolve((stdout || '').trim() || '{}');
