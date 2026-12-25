@@ -838,7 +838,7 @@ app.post('/lead/start', async (req, res) => {
   if (!claudeModule) return res.status(503).json({ error: 'claude module unavailable' });
   const b = req.body || {};
   if (!b.prompt) return res.status(400).json({ error: 'prompt required' });
-  try { res.json(await claudeModule.leadStart({ prompt: b.prompt, resume: b.resume, cwd: b.cwd, role: b.role === 'hobby' ? 'hobby' : 'lead', job: b.job, studio: b.studio !== false, model: b.model, timeoutMs: b.timeoutMs })); }
+  try { res.json(await claudeModule.leadStart({ prompt: b.prompt, resume: b.resume, cwd: b.cwd, role: b.role === 'hobby' ? 'hobby' : 'lead', job: b.job, studio: b.studio !== false, model: b.model, timeoutMs: b.timeoutMs, token: b.token })); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.post('/lead/status', (req, res) => {

@@ -874,7 +874,7 @@ function parseLeadOutput(out) {
   try { return JSON.parse(String(out).trim()); } catch (_) { return null; }
 }
 
-async function leadStart({ prompt, resume, cwd, role = 'lead', job, studio = true, model, timeoutMs = 30 * 60 * 1000 } = {}) {
+async function leadStart({ prompt, resume, cwd, role = 'lead', job, studio = true, model, timeoutMs = 30 * 60 * 1000, token } = {}) {
   if (!prompt) throw new Error('leadStart needs a prompt');
   const busy = leadBusy();
   if (busy) return { started: false, busy: true, id: busy[0] };
@@ -896,7 +896,9 @@ async function leadStart({ prompt, resume, cwd, role = 'lead', job, studio = tru
   const inFd = fs.openSync(promptFile, 'r');
   const child = spawn(bin, args, {
     cwd: workDir, shell: true, windowsHide: true, detached: process.platform !== 'win32',
-    env: { ...process.env, ...providerEnv('alexlead'), AI_ROLE: role, AI_WORKDIR: workDir, AI_JOB: job || '' },
+    // LEAD_TOOL_TOKEN: this run's key to the hub's tools (the two Autos), from
+    // the hub; only lead runs get one.
+    env: { ...process.env, ...providerEnv('alexlead'), AI_ROLE: role, AI_WORKDIR: workDir, AI_JOB: job || '', LEAD_TOOL_TOKEN: role === 'lead' && token ? String(token).replace(/[^a-f0-9]/gi, '') : '' },
     stdio: [inFd, 'pipe', 'pipe'],
   });
   const run = { child, state: 'running', out: '', err: '', startedAt: Date.now(), role, resume: resume || null };
