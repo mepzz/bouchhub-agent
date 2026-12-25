@@ -833,6 +833,29 @@ app.post('/claude/preflight', async (req, res) => {
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Alex's lead: start a run (returns at once with an id), poll it, stop it all.
+app.post('/lead/start', async (req, res) => {
+  if (!claudeModule) return res.status(503).json({ error: 'claude module unavailable' });
+  const b = req.body || {};
+  if (!b.prompt) return res.status(400).json({ error: 'prompt required' });
+  try { res.json(await claudeModule.leadStart({ prompt: b.prompt, resume: b.resume, cwd: b.cwd, role: b.role === 'hobby' ? 'hobby' : 'lead', job: b.job, studio: b.studio !== false, model: b.model, timeoutMs: b.timeoutMs })); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/lead/status', (req, res) => {
+  if (!claudeModule) return res.status(503).json({ error: 'claude module unavailable' });
+  res.json(claudeModule.leadStatus(String((req.body || {}).id || '')));
+});
+app.post('/lead/stop', async (req, res) => {
+  if (!claudeModule) return res.status(503).json({ error: 'claude module unavailable' });
+  try { res.json(await claudeModule.leadStop()); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+// The approval list's self-test, for the hub's status page and the dry run.
+app.post('/lead/policy-check', (req, res) => {
+  if (!claudeModule) return res.status(503).json({ error: 'claude module unavailable' });
+  try { res.json(claudeModule.policySelfTest()); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // Recent console output of a provider's work sessions.
 app.post('/claude/console', async (req, res) => {
   if (!claudeModule) return res.status(503).json({ error: 'claude module unavailable' });

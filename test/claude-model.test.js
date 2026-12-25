@@ -46,12 +46,25 @@ test('anything that is not an alias character is dropped, never quoted', () => {
 
 test('providerFlags appends the model after the provider flags', () => {
   delete process.env.LEAD_FLAGS;
-  assert.strictEqual(claude._providerFlags('lead', true, 'fable'), '--verbose --dangerously-skip-permissions --model fable');
-  assert.strictEqual(claude._providerFlags('lead', true), '--verbose --dangerously-skip-permissions');
+  assert.strictEqual(claude._providerFlags('lead', true, 'fable'), `--verbose ${claude.POLICY_FLAGS} --model fable`);
+  assert.strictEqual(claude._providerFlags('lead', true), `--verbose ${claude.POLICY_FLAGS}`);
   delete process.env.CODEX_FLAGS;
-  assert.strictEqual(claude._providerFlags('codex', true, 'gpt-6-astra'),
-    '--dangerously-bypass-approvals-and-sandbox --model gpt-6-astra');
-  assert.strictEqual(claude._providerFlags('codex', true), '--dangerously-bypass-approvals-and-sandbox');
+  assert.ok(claude._providerFlags('codex', true, 'gpt-6-astra').endsWith(' --model gpt-6-astra'));
+});
+
+test('autonomous sessions keep their permission checks on', () => {
+  for (const p of ['claude', 'claude2', 'lead', 'alexlead']) {
+    const f = claude._providerFlags(p, true);
+    assert.ok(f.includes('--permission-mode dontAsk') && f.includes('--settings'), p);
+    assert.ok(!f.includes('dangerously'), p);
+  }
+  const codex = claude._providerFlags('codex', true);
+  assert.ok(codex.includes('-s workspace-write') && !codex.includes('dangerously'));
+});
+
+test('the approval-list hook passes its self-test', () => {
+  const t = claude.policySelfTest();
+  assert.deepStrictEqual(t, { ok: true, read: 'allow', secret: 'deny', edit: 'deny' });
 });
 
 console.log(`\n${passed} passed`);

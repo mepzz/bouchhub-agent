@@ -4,3 +4,6 @@ node_modules/
 
 
 local.config.json
+
+policy-settings.json
+lead-mcp.json

@@ -28,16 +28,62 @@ const path = require('path');
 // looped through strikes forever. Piping the prompt file into stdin (as codex
 // always did) delivers it byte-for-byte. `pipeFlag` is any flag the CLI needs
 // to read the piped prompt in non-interactive mode (claude: -p print mode).
+// ── The approval list ────────────────────────────────────────────────────────
+// Claude sessions used to start with every permission check switched off.
+// Now they start in dontAsk mode with policy-hook.js deciding EVERY tool call
+// from the fixed list in policy.js: what is on it runs, the rest is refused
+// with a request queued for the lead or Alex, and nothing waits at a prompt
+// (dontAsk never prompts, it refuses). Codex keeps its own sandbox instead:
+// it may write its work folder (not .git) and reach the network, nothing else.
+const POLICY_SETTINGS = path.join(__dirname, 'policy-settings.json');
+const POLICY_HOOK = path.join(__dirname, 'policy-hook.js');
+function policySettings() {
+  return {
+    permissions: { defaultMode: 'dontAsk' },
+    hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `"${process.execPath}" "${POLICY_HOOK}"`, timeout: 20 }] }] },
+  };
+}
+function ensurePolicySettings() {
+  const fs = require('fs');
+  const want = JSON.stringify(policySettings(), null, 1);
+  let have = null;
+  try { have = fs.readFileSync(POLICY_SETTINGS, 'utf8'); } catch (_) {}
+  if (have !== want) fs.writeFileSync(POLICY_SETTINGS, want);
+  return POLICY_SETTINGS;
+}
+const POLICY_FLAGS = `--permission-mode dontAsk --settings "${POLICY_SETTINGS}"`;
+const CODEX_SANDBOX = '-s workspace-write -c sandbox_workspace_write.network_access=true -c windows.sandbox=unelevated --skip-git-repo-check';
+const CODEX_READONLY = '-s read-only -c windows.sandbox=unelevated --skip-git-repo-check';
+
+// Before a session starts, prove the hook is there and refuses what it should:
+// a missing or broken hook would let every tool run.
+function policySelfTest() {
+  const { spawnSync } = require('child_process');
+  ensurePolicySettings();
+  const probe = (ev) => {
+    const r = spawnSync(process.execPath, [POLICY_HOOK], {
+      input: JSON.stringify(ev), encoding: 'utf8', timeout: 15000, windowsHide: true,
+      env: { ...process.env, AI_ROLE: 'agent', AI_PROVIDER: 'selftest', AI_BOARD_STATE: path.join(os.tmpdir(), 'ai-board-selftest') },
+    });
+    try { return JSON.parse(r.stdout).hookSpecificOutput.permissionDecision; } catch (_) { return null; }
+  };
+  const read = probe({ tool_name: 'Read', tool_input: { file_path: __filename }, cwd: os.homedir() });
+  const secret = probe({ tool_name: 'Read', tool_input: { file_path: path.join(os.homedir(), '.ssh', 'id_rsa') }, cwd: os.homedir() });
+  const edit = probe({ tool_name: 'Edit', tool_input: { file_path: POLICY_HOOK }, cwd: os.homedir() });
+  const ok = read === 'allow' && secret === 'deny' && edit === 'deny';
+  return { ok, read, secret, edit };
+}
+
 const PROVIDERS = {
   claude: {
     cli: 'claude', binEnv: 'CLAUDE_BIN', defaultFolder: 'BouchHub2',
     subcmd: '', promptVia: 'stdin', pipeFlag: '-p', usageGate: true,
-    flags: (auto) => `--verbose${auto ? ' --dangerously-skip-permissions' : ''}`,
+    flags: (auto) => `--verbose${auto ? ' ' + POLICY_FLAGS : ''}`,
   },
   codex: {
     cli: 'codex', binEnv: 'CODEX_BIN', defaultFolder: 'BouchHub-Codex',
     subcmd: 'exec', promptVia: 'stdin', pipeFlag: '', usageGate: false,
-    flags: (auto) => (auto ? '--dangerously-bypass-approvals-and-sandbox' : ''),
+    flags: (auto) => (auto ? CODEX_SANDBOX : ''),
     modelOpt: '--model',
   },
   gemini: {
@@ -55,7 +101,7 @@ const PROVIDERS = {
   claude2: {
     cli: 'claude', binEnv: 'CLAUDE2_BIN', defaultFolder: 'BouchHub-Claude2',
     subcmd: '', promptVia: 'stdin', pipeFlag: '-p', usageGate: true,
-    flags: (auto) => `--verbose${auto ? ' --dangerously-skip-permissions' : ''}`,
+    flags: (auto) => `--verbose${auto ? ' ' + POLICY_FLAGS : ''}`,
   },
   // The Creature Studio's Lead: the same Claude CLI and (by default) the same
   // org as `claude`, but its OWN provider so it gets its own single-session
@@ -65,7 +111,15 @@ const PROVIDERS = {
   lead: {
     cli: 'claude', binEnv: 'LEAD_BIN', defaultFolder: 'PartyGame-Lead',
     subcmd: '', promptVia: 'stdin', pipeFlag: '-p', usageGate: true,
-    flags: (auto) => `--verbose${auto ? ' --dangerously-skip-permissions' : ''}`,
+    flags: (auto) => `--verbose${auto ? ' ' + POLICY_FLAGS : ''}`,
+  },
+  // Alex's lead: his one contact in AlexBot's DMs. Its own provider, so it has
+  // its own lock and never blocks the Creature Studio's Lead; it runs through
+  // leadStart() below rather than work(). ALEXLEAD_CONFIG_DIR may pin another org.
+  alexlead: {
+    cli: 'claude', binEnv: 'ALEXLEAD_BIN', defaultFolder: path.join('..', 'bouch-projects'),
+    subcmd: '', promptVia: 'stdin', pipeFlag: '-p', usageGate: true,
+    flags: (auto) => `--verbose${auto ? ' ' + POLICY_FLAGS : ''}`,
   },
 };
 // The flag that gets a CLI PAST its interactive gate — the folder-trust dialog,
@@ -75,7 +129,20 @@ const PROVIDERS = {
 // deputy's escalation sat at a trust dialog for the full timeout every time the
 // CLI's trust state reset (a self-update, a new work folder). It never needed a
 // tool — it needed to not be asked.
+//
+// The permission checks now stay ON: dontAsk also never shows a dialog, it
+// refuses instead, which is what keeps these calls from hanging.
 const BYPASS = {
+  claude: POLICY_FLAGS,
+  claude2: POLICY_FLAGS,
+  lead: POLICY_FLAGS,
+  alexlead: POLICY_FLAGS,
+  codex: CODEX_READONLY,
+  gemini: '--yolo',
+};
+// The voice assistant is Alex talking live, through the hub's own tools over
+// MCP; its tool list is fixed by the hub (allowedTools). It keeps the old flags.
+const VOICE_BYPASS = {
   claude: '--dangerously-skip-permissions',
   claude2: '--dangerously-skip-permissions',
   lead: '--dangerously-skip-permissions',
@@ -134,6 +201,9 @@ function providerEnv(name) {
     env.ANTHROPIC_API_KEY = '';
     env.ANTHROPIC_AUTH_TOKEN = '';
   }
+  // Who is asking, for the approval list's hook.
+  env.AI_ROLE = name === 'alexlead' ? 'lead' : 'agent';
+  env.AI_PROVIDER = name;
   return env;
 }
 
@@ -499,15 +569,43 @@ function work({ provider = 'claude', prompt, cwd, autoAccept = true, model } = {
     ? (path.isAbsolute(cwd) ? cwd : path.join(os.homedir(), cwd))
     : workFolderFor(provider);
 
+  // No session starts unless the approval list's hook is present and working.
+  if (autoAccept && p.cli === 'claude') {
+    const t = policySelfTest();
+    if (!t.ok) {
+      try { fs.appendFileSync(LOG, `\n[agent] NOT starting ${provider}: the approval-list hook failed its self-test (${JSON.stringify(t)}).\n`); } catch (_) {}
+      return { launched: false, provider, error: 'approval-list hook failed its self-test' };
+    }
+  }
+  // Codex's sandbox can't write .git, so it doesn't commit; the launcher does,
+  // after it finishes (and pushes only when the hand-off asked for a push).
+  const codexGit = autoAccept && provider === 'codex';
+  const wantsPush = codexGit && /git push/i.test(prompt);
+  const fullPrompt = codexGit
+    ? `${prompt}\n\nNOTE FROM THE LAUNCHER: your sandbox can't write .git, so don't run git add, commit, rebase or push. When you finish, put a one-line commit message in a file named .agent-commit-msg in the work folder; the launcher commits your changes${wantsPush ? ', rebases on origin/main and pushes' : ''} for you. Run the tests yourself before you finish.\n`
+    : prompt;
+
   const flags = providerFlags(provider, autoAccept, model);
   const promptFile = path.join(os.tmpdir(), `bouchhub-handoff-${provider}-${Date.now()}.txt`);
-  fs.writeFileSync(promptFile, prompt, 'utf8');
+  fs.writeFileSync(promptFile, fullPrompt, 'utf8');
   try { fs.appendFileSync(LOG, `\n===== BouchHub ${provider} session started (${new Date().toISOString()}) =====\n`); } catch (_) {}
 
   const bin = _bins[provider] || process.env[p.binEnv] || p.cli;
   // Pin this session to its org's config dir (multi-org Claude). No-op when unset.
   const cfgDir = configDirFor(provider);
   const cfgLine = cfgDir ? `$env:CLAUDE_CONFIG_DIR='${cfgDir.replace(/'/g, "''")}'` : null;
+  // The same env complete() gets: no API key (subscription only) and who is
+  // asking, for the approval list. This used to be missing on Windows.
+  const envLines = Object.entries({ ...providerEnv(provider), AI_WORKDIR: workDir })
+    .filter(([k]) => k !== 'CLAUDE_CONFIG_DIR')
+    .map(([k, v]) => `$env:${k}='${String(v).replace(/'/g, "''")}'`);
+  const commitLines = codexGit ? [
+    `if (Test-Path -LiteralPath '.git') {`,
+    `$m = 'codex: work from the hub'; if (Test-Path '.agent-commit-msg') { $m = (Get-Content -Raw '.agent-commit-msg').Trim(); Remove-Item '.agent-commit-msg' }`,
+    `git add -A; git diff --cached --quiet; if ($LASTEXITCODE -ne 0) { git commit -q -m $m; Write-Output "[launcher] committed: $m" }`,
+    wantsPush ? `git fetch -q origin main; git rebase origin/main; if ($LASTEXITCODE -eq 0) { git push -q origin HEAD:main; Write-Output "[launcher] pushed (exit $LASTEXITCODE)" } else { git rebase --abort; Write-Output '[launcher] rebase conflict: commit left unpushed for the lead' }` : '',
+    `}`,
+  ].filter(Boolean).join(' ') : null;
 
   if (process.platform === 'win32') {
     const pf = promptFile.replace(/'/g, "''");
@@ -516,14 +614,17 @@ function work({ provider = 'claude', prompt, cwd, autoAccept = true, model } = {
     // which silently dropped everything after the handoff's opening paragraph —
     // including the assigned item. Stdin delivers the prompt byte-for-byte.
     const pipeExpr = ['Get-Content', '-Raw', `'${pf}'`, '|', '&', bin, p.subcmd, flags, p.pipeFlag, '2>&1'].filter(Boolean).join(' ');
-    const display = ['(stdin) &', bin.replace(/"/g, ''), p.subcmd, flags, p.pipeFlag].filter(Boolean).join(' ');
+    // No quotes in the echoed line: it sits inside a double-quoted string.
+    const display = ['(stdin) &', bin, p.subcmd, flags, p.pipeFlag].filter(Boolean).join(' ').replace(/"/g, '');
     const psInner = [
       `$ErrorActionPreference='Continue'`,
       cfgLine,
+      ...envLines,
       `Set-Location -LiteralPath '${workDir.replace(/'/g, "''")}'`,
       `Write-Output "[launcher] running: ${display}"`,
       pipeExpr,
       `Write-Output "[launcher] ${provider} exited with code $LASTEXITCODE"`,
+      commitLines,
     ].filter(Boolean).join('; ');
     // Full path to PowerShell (a background agent's PATH may not include it), and
     // NEVER detached (a detached PowerShell here starts, exits 0, runs nothing).
@@ -557,7 +658,7 @@ function work({ provider = 'claude', prompt, cwd, autoAccept = true, model } = {
   // Non-Windows dev fallback — same stdin delivery as Windows.
   const shRun = `cat '${promptFile}' | ${[bin, p.subcmd, flags, p.pipeFlag].filter(Boolean).join(' ')}`;
   const child = spawn('sh', ['-c', `cd '${workDir}' && ${shRun} 2>&1 | tee -a '${LOG}'`],
-    { detached: true, stdio: 'ignore', env: { ...process.env, ...providerEnv(provider) } });
+    { detached: true, stdio: 'ignore', env: { ...process.env, ...providerEnv(provider), AI_WORKDIR: workDir } });
   _locks[provider] = { child, startedAt: Date.now(), pid: child.pid };
   child.on('exit', () => { if (_locks[provider] && _locks[provider].child === child) _locks[provider] = null; });
   child.unref();
@@ -665,7 +766,7 @@ function buildVoiceArgs({ provider = 'claude', model, mcpPath, systemPromptPath,
   if (tools.length) args.push('--allowedTools', ...tools.map(q));
   if (systemPromptPath) args.push('--append-system-prompt-file', q(systemPromptPath));
   if (resumeSessionId && /^[A-Za-z0-9-]+$/.test(String(resumeSessionId))) args.push('--resume', String(resumeSessionId));
-  if (BYPASS[provider]) args.push(BYPASS[provider]);
+  if (VOICE_BYPASS[provider]) args.push(VOICE_BYPASS[provider]);
   return args.filter(Boolean);
 }
 
@@ -738,9 +839,124 @@ async function voice({ provider = 'claude', prompt, model, systemPrompt = '', mc
   });
 }
 
+// ── Alex's lead ──────────────────────────────────────────────────────────────
+// The hub's lead service runs its Claude sessions here: one at a time, in the
+// background, under the approval list, with only Roblox Studio's MCP server
+// (or none) — never the account's other connectors. The hub starts a run, polls
+// it, and can stop everything at once ("pause"): the lead's run, every
+// handoff.py worker and the Codex sessions they started.
+const LEAD_MCP = path.join(__dirname, 'lead-mcp.json');
+const _leadRuns = {}; // id → { child, state, out, err, startedAt, endedAt, result }
+
+function leadMcpConfig() {
+  const fs = require('fs');
+  const bat = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Roblox', 'mcp.bat');
+  if (!fs.existsSync(bat)) return null;
+  const want = JSON.stringify({ mcpServers: { 'roblox-studio': { command: bat, args: ['--stdio'] } } }, null, 1);
+  let have = null;
+  try { have = fs.readFileSync(LEAD_MCP, 'utf8'); } catch (_) {}
+  if (have !== want) fs.writeFileSync(LEAD_MCP, want);
+  return LEAD_MCP;
+}
+
+function leadBusy() {
+  return Object.entries(_leadRuns).find(([, r]) => r.state === 'running') || null;
+}
+
+// The last JSON object `claude -p --output-format json` printed.
+function parseLeadOutput(out) {
+  const lines = String(out || '').trim().split(/\r?\n/).reverse();
+  for (const l of lines) {
+    const s = l.trim();
+    if (!s.startsWith('{')) continue;
+    try { return JSON.parse(s); } catch (_) {}
+  }
+  try { return JSON.parse(String(out).trim()); } catch (_) { return null; }
+}
+
+async function leadStart({ prompt, resume, cwd, role = 'lead', job, studio = true, model, timeoutMs = 30 * 60 * 1000 } = {}) {
+  if (!prompt) throw new Error('leadStart needs a prompt');
+  const busy = leadBusy();
+  if (busy) return { started: false, busy: true, id: busy[0] };
+  const t = policySelfTest();
+  if (!t.ok) return { started: false, error: `approval-list hook failed its self-test (${JSON.stringify(t)})` };
+  const fs = require('fs');
+  const workDir = cwd || path.join(os.homedir(), 'bouch-projects');
+  const p = providerOf('alexlead');
+  const bin = (await resolveBin('alexlead')) || (await resolveBin('claude')) || process.env[p.binEnv] || 'claude';
+  const mcp = studio && role === 'lead' ? leadMcpConfig() : null;
+  const clean = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, '');
+  const args = ['-p', '--output-format', 'json', POLICY_FLAGS, '--strict-mcp-config'];
+  if (mcp) args.push('--mcp-config', `"${mcp}"`);
+  if (resume) args.push('--resume', clean(resume));
+  if (model) args.push('--model', clean(model));
+  const id = 'L' + Date.now().toString(36);
+  const promptFile = path.join(os.tmpdir(), `bouchhub-lead-${id}.txt`);
+  fs.writeFileSync(promptFile, prompt, 'utf8');
+  const inFd = fs.openSync(promptFile, 'r');
+  const child = spawn(bin, args, {
+    cwd: workDir, shell: true, windowsHide: true, detached: process.platform !== 'win32',
+    env: { ...process.env, ...providerEnv('alexlead'), AI_ROLE: role, AI_WORKDIR: workDir, AI_JOB: job || '' },
+    stdio: [inFd, 'pipe', 'pipe'],
+  });
+  const run = { child, state: 'running', out: '', err: '', startedAt: Date.now(), role, resume: resume || null };
+  _leadRuns[id] = run;
+  child.stdout.on('data', d => { run.out += d; });
+  child.stderr.on('data', d => { run.err += d; });
+  const killer = setTimeout(() => { run.timedOut = true; killTree(child); }, timeoutMs);
+  const done = (code) => {
+    clearTimeout(killer);
+    try { fs.closeSync(inFd); } catch (_) {}
+    try { fs.unlinkSync(promptFile); } catch (_) {}
+    if (run.state !== 'running') return;
+    const j = parseLeadOutput(run.out);
+    run.endedAt = Date.now();
+    run.code = code;
+    run.result = j ? { text: j.result || '', sessionId: j.session_id || null, isError: !!j.is_error, turns: j.num_turns || null, usage: j.usage || null, subtype: j.subtype || null } : null;
+    run.state = run.stopped ? 'stopped' : run.result && !run.result.isError ? 'done' : 'failed';
+    if (!run.result) run.error = run.timedOut ? `no answer in ${Math.round(timeoutMs / 60000)} min` : (authFailure(run.out + run.err) || (run.err || run.out).slice(-400) || `exit ${code}`);
+  };
+  child.on('close', done);
+  child.on('error', (e) => { run.err += e.message; done(-1); });
+  // Forget finished runs after a day.
+  for (const [k, r] of Object.entries(_leadRuns)) if (r.endedAt && Date.now() - r.endedAt > 24 * 3600 * 1000) delete _leadRuns[k];
+  return { started: true, id };
+}
+
+function leadStatus(id) {
+  const r = _leadRuns[id];
+  if (!r) return { id, state: 'unknown' };
+  return { id, state: r.state, role: r.role, startedAt: r.startedAt, endedAt: r.endedAt || null, result: r.result || null, error: r.error || null };
+}
+
+// Stop the lead's run(s), every handoff.py worker and the Codex they started.
+async function leadStop() {
+  const stopped = [];
+  for (const [id, r] of Object.entries(_leadRuns)) {
+    if (r.state === 'running') { r.stopped = true; killTree(r.child); r.state = 'stopped'; r.endedAt = Date.now(); stopped.push(id); }
+  }
+  const workers = [];
+  if (process.platform === 'win32') {
+    const ps = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'handoff\\.py.+_run' } | ForEach-Object { $_.ProcessId }`;
+    const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `"${ps}"`], { timeoutMs: 20000 });
+    for (const pid of String(r.out).split(/\s+/).filter(x => /^\d+$/.test(x))) {
+      await run('taskkill', ['/pid', pid, '/t', '/f'], { timeoutMs: 10000 });
+      workers.push(Number(pid));
+    }
+  } else {
+    const r = await run('pgrep', ['-f', 'handoff.py.*_run'], { timeoutMs: 10000 });
+    for (const pid of String(r.out).split(/\s+/).filter(x => /^\d+$/.test(x))) {
+      try { process.kill(-Number(pid), 'SIGKILL'); } catch (_) { try { process.kill(Number(pid), 'SIGKILL'); } catch (_) {} }
+      workers.push(Number(pid));
+    }
+  }
+  return { stopped, workers };
+}
+
 module.exports = {
   status, work, complete, parseUsage, parseLimit, preflight, consoleTail,
   resolveBin, resolveClaude, PROVIDERS, logPathFor, workFolderFor, LOG_PATH,
   voice, buildVoiceArgs, voiceWorkFolder, mcpUrlFor, VOICE_DEFAULT_TOOLS,
-  authFailure, binGone, looksLikeMissingBinary, forgetBin, _bins, _run: run, _killTree: killTree, _modelFlag: modelFlag, _modelOptFor: modelOptFor, _providerFlags: providerFlags,
+  leadStart, leadStatus, leadStop, policySelfTest, ensurePolicySettings, POLICY_FLAGS,
+  authFailure, binGone, looksLikeMissingBinary, forgetBin, _bins, _run: run, _killTree: killTree, _modelFlag: modelFlag, _modelOptFor: modelOptFor, _providerFlags: providerFlags, _parseLeadOutput: parseLeadOutput,
 };
