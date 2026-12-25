@@ -182,5 +182,15 @@ command('relative shell read in .ssh is secret', 'cat config', 'never', {}, path
 command('relative download uses event cwd', 'curl -o output.txt https://example.invalid/file', 'allow', { cwd: outside }, project, recorded('downloaded', [normalized(file)]));
 command('relative ledger deletion uses event cwd', 'rm output.txt', 'allow', { cwd: outside, ledger: [{ kind: 'downloaded', path: file }] }, project, recorded('deleted', [normalized(file)]));
 
+// From the lead's dry run (2026-12-25): throwing output away is not a write,
+// and looking at scheduled tasks or services is reading.
+command('discarding errors: 2>/dev/null', 'cat BOARD.md 2>/dev/null | head -5', 'allow');
+command('discarding errors: 2>$null', 'Get-Content BOARD.md 2>$null', 'allow');
+command('discarding output: > nul', 'git status > nul', 'allow');
+command('schtasks /query reads', 'schtasks /query /tn x', 'allow');
+command('sc query reads', 'sc query wuauserv', 'allow');
+command('schtasks /create still asks', 'schtasks /create /tn x /tr calc', 'ask');
+command('sc config still asks', 'sc config wuauserv start= disabled', 'ask');
+
 console.log(`\n${passed} passed, ${failed} failed (${passed + failed} checks)`);
 if (failed) process.exitCode = 1;

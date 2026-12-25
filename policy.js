@@ -163,7 +163,11 @@ function stripRedirect(ws, ctx, notes) {
       i++; continue;
     }
     const inline = /^\d?>>?(.+)$/.exec(w);
-    if (inline && !/^&\d$/.test(inline[1])) { notes.writes.push(inline[1]); continue; }
+    if (inline && !/^&\d$/.test(inline[1])) {
+      // 2>/dev/null and friends throw output away: nothing is written.
+      if (!/^(\$null|nul|\/dev\/null)$/i.test(inline[1])) notes.writes.push(inline[1]);
+      continue;
+    }
     out.push(w);
   }
   return out;
@@ -278,6 +282,8 @@ function decideSegment(seg, ctx, out) {
   const inst = decideInstall(ws, [cmd, ...low.slice(1)]);
   if (inst) return inst;
 
+  // Looking at scheduled tasks and services is reading; changing them asks.
+  if ((cmd === 'schtasks' && low[1] === '/query') || (cmd === 'sc' && ['query', 'queryex', 'qc'].includes(low[1]))) return allow('reading system state');
   if (SECURITY_CMDS.test(cmd)) return ask(`${cmd} changes security, services or system settings`);
   if (/^(shutdown|restart-computer|stop-computer|logoff)$/.test(cmd)) return ask('shutting the PC down');
   if (/^(taskkill|stop-process|kill|pkill|killall|spps)$/.test(cmd)) {
